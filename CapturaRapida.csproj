@@ -9,4 +9,8 @@
     <AssemblyName>CapturaRapida</AssemblyName>
     <RootNamespace>CapturaRapida</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- PresentMon (Intel) para FPS y latencia de input; se baja aparte a tools/. -->
+    <None Include="tools\PresentMon*.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

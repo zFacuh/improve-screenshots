@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -12,6 +13,7 @@ namespace CapturaRapida;
 internal sealed class TrayAppContext : ApplicationContext
 {
     private const int HotkeyId = 0x517A;
+    private const int MetricsHotkeyId = 0x517B;
     private const uint ModControl = 0x0002;
     private const uint ModShift = 0x0004;
     private const uint ModNoRepeat = 0x4000;
@@ -22,12 +24,17 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly Icon _appIcon;
     private readonly HotkeyMessageWindow _hotkeyWindow;
     private readonly ToolStripMenuItem _startupMenuItem;
+    private readonly ToolStripMenuItem _metricsMenuItem;
     private OverlayForm? _activeOverlay;
+    private MetricsOverlayForm? _metricsOverlay;
     private bool _disposed;
 
     public TrayAppContext()
     {
         _appIcon = CreateAppIcon();
+
+        // Si la app se cerró de golpe con las métricas prendidas, puede haber quedado la sesión ETW.
+        PresentMonReader.StopEtwSession();
 
         _startupMenuItem = new ToolStripMenuItem("Iniciar con Windows")
         {
@@ -36,8 +43,12 @@ internal sealed class TrayAppContext : ApplicationContext
         };
         _startupMenuItem.Click += (_, _) => SetAutoStart(_startupMenuItem.Checked);
 
+        _metricsMenuItem = new ToolStripMenuItem("Mostrar métricas (Ctrl + Shift + M)");
+        _metricsMenuItem.Click += (_, _) => ToggleMetrics();
+
         var menu = new ContextMenuStrip();
         menu.Items.Add("Nueva captura (Ctrl + Shift + S)", null, (_, _) => TriggerCapture());
+        menu.Items.Add(_metricsMenuItem);
         menu.Items.Add("Abrir carpeta de capturas", null, (_, _) => OpenCapturesFolder());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_startupMenuItem);
@@ -53,7 +64,11 @@ internal sealed class TrayAppContext : ApplicationContext
         };
         _trayIcon.DoubleClick += (_, _) => TriggerCapture();
 
-        _hotkeyWindow = new HotkeyMessageWindow(HotkeyId, TriggerCapture);
+        _hotkeyWindow = new HotkeyMessageWindow(new Dictionary<int, Action>
+        {
+            [HotkeyId] = TriggerCapture,
+            [MetricsHotkeyId] = ToggleMetrics
+        });
         bool registered = NativeMethods.RegisterHotKey(
             _hotkeyWindow.Handle,
             HotkeyId,
@@ -64,6 +79,35 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             _trayIcon.Text = "CapturaRápida (Atajo ocupado - usar clic)";
         }
+
+        bool metricsRegistered = NativeMethods.RegisterHotKey(
+            _hotkeyWindow.Handle,
+            MetricsHotkeyId,
+            ModControl | ModShift | ModNoRepeat,
+            (uint)Keys.M);
+
+        if (!metricsRegistered)
+        {
+            _metricsMenuItem.Text = "Mostrar métricas (atajo ocupado)";
+        }
+    }
+
+    private void ToggleMetrics()
+    {
+        if (_metricsOverlay != null && !_metricsOverlay.IsDisposed)
+        {
+            _metricsOverlay.Close();
+            return;
+        }
+
+        _metricsOverlay = new MetricsOverlayForm();
+        _metricsOverlay.FormClosed += (_, _) =>
+        {
+            _metricsOverlay = null;
+            _metricsMenuItem.Checked = false;
+        };
+        _metricsOverlay.Show();
+        _metricsMenuItem.Checked = true;
     }
 
     private void TriggerCapture()
@@ -150,6 +194,8 @@ internal sealed class TrayAppContext : ApplicationContext
         if (disposing)
         {
             NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, HotkeyId);
+            NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, MetricsHotkeyId);
+            _metricsOverlay?.Close();
             _hotkeyWindow.DestroyHandle();
             _activeOverlay?.Close();
             _trayIcon.Visible = false;
@@ -194,21 +240,19 @@ internal sealed class TrayAppContext : ApplicationContext
 internal sealed class HotkeyMessageWindow : NativeWindow
 {
     private const int WmHotkey = 0x0312;
-    private readonly int _hotkeyId;
-    private readonly Action _onPressed;
+    private readonly Dictionary<int, Action> _handlers;
 
-    public HotkeyMessageWindow(int hotkeyId, Action onPressed)
+    public HotkeyMessageWindow(Dictionary<int, Action> handlers)
     {
-        _hotkeyId = hotkeyId;
-        _onPressed = onPressed;
+        _handlers = handlers;
         CreateHandle(new CreateParams());
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WmHotkey && m.WParam.ToInt32() == _hotkeyId)
+        if (m.Msg == WmHotkey && _handlers.TryGetValue(m.WParam.ToInt32(), out Action? handler))
         {
-            _onPressed();
+            handler();
         }
         base.WndProc(ref m);
     }
