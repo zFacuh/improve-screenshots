@@ -135,10 +135,12 @@ internal sealed class MetricsOverlayForm : Form
             : _presentMon.LastError != null && !_presentMon.IsRunning ? "sin permiso"
             : Fmt(fps, "0");
 
-        var rows = new List<MetricRow>(6)
+        var rows = new List<MetricRow>(5)
         {
-            new("FPS", fpsText, "", fpsStatusMessage || fps is null, AccentLabel: true, CompactPrimary: fpsStatusMessage),
-            new("INPUT", Fmt(input, "0.0"), input is not null ? " ms" : "", input is null),
+            // El delay de input va a la derecha de los FPS, sin título; si no hay dato, no se muestra.
+            new("FPS", fpsText, "", fpsStatusMessage || fps is null,
+                Secondary: !fpsStatusMessage && input is not null ? Fmt(input, "0") : null,
+                SecondaryUnit: " ms", AccentLabel: true, CompactPrimary: fpsStatusMessage),
             new("CPU", Fmt(s.CpuUsage, "0"), s.CpuUsage is not null ? "%" : "", s.CpuUsage is null,
                 Fmt(s.CpuTemp, "0"), s.CpuTemp is not null ? "°C" : "", s.CpuTemp),
             new("GPU", Fmt(s.GpuUsage, "0"), s.GpuUsage is not null ? "%" : "", s.GpuUsage is null,
@@ -450,7 +452,9 @@ internal sealed class MetricsOverlayForm : Form
 
                 if (row.Secondary != null)
                 {
-                    Brush secBrush = GetTempBrush(row.TempC, row.Secondary == "--");
+                    Brush secBrush = row.TempC is null && row.Secondary != "--"
+                        ? _valueBrush!
+                        : GetTempBrush(row.TempC, row.Secondary == "--");
                     float sw = DrawTabular(g, row.Secondary, valueFont, secBrush, tempX, MathF.Round(baselineY - valueAscent), sf);
 
                     if (!string.IsNullOrEmpty(row.SecondaryUnit))
