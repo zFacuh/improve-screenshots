@@ -66,7 +66,11 @@ internal sealed class MetricsOverlayForm : Form
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         TopMost = true;
-        _timer.Tick += (_, _) => RefreshOverlay();
+        _timer.Tick += (_, _) =>
+        {
+            EnsureAboveForeground();
+            RefreshOverlay();
+        };
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -86,12 +90,23 @@ internal sealed class MetricsOverlayForm : Form
         base.OnShown(e);
         _presentMon.Start();
         RefreshOverlay();
-        KeepOnTop(); // una sola vez: re-afirmarlo cada tick molesta a DWM y tapa el selector de capturas
+        KeepOnTop();
+        // Juegos como Witcher 3 marcan su ventana como TOPMOST: al volver al juego queda encima
+        // del panel. Se re-afirma al cambiar la ventana en primer plano (y en cada tick por si acaso),
+        // solo si esa ventana quedó por encima.
+        _foregroundProc = (_, _, _, _, _, _, _) => EnsureAboveForeground();
+        _foregroundHook = SetWinEventHook(EventSystemForeground, EventSystemForeground, IntPtr.Zero,
+            _foregroundProc, 0, 0, WinEventOutOfContext);
         _timer.Start();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        if (_foregroundHook != IntPtr.Zero)
+        {
+            UnhookWinEvent(_foregroundHook);
+            _foregroundHook = IntPtr.Zero;
+        }
         _timer.Stop();
         _presentMon.Stop();
         base.OnFormClosed(e);
@@ -670,6 +685,44 @@ internal sealed class MetricsOverlayForm : Form
         NativeMethods.SetWindowPos(Handle, NativeMethods.HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
     }
 
+    /// <summary>
+    /// Si la ventana en primer plano quedó por encima del panel, lo vuelve a subir.
+    /// No hace nada si el primer plano es de esta app (p. ej. el selector de capturas).
+    /// </summary>
+    private void EnsureAboveForeground()
+    {
+        if (IsDisposed || !IsHandleCreated)
+        {
+            return;
+        }
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == Handle)
+        {
+            return;
+        }
+        GetWindowThreadProcessId(fg, out uint fgPid);
+        if (fgPid == (uint)_ownPid)
+        {
+            return;
+        }
+
+        const uint GwHwndPrev = 3;
+        IntPtr h = Handle;
+        for (int i = 0; i < 4096; i++)
+        {
+            h = GetWindow(h, GwHwndPrev);
+            if (h == IntPtr.Zero)
+            {
+                return; // el primer plano está por debajo: nada que hacer
+            }
+            if (h == fg)
+            {
+                KeepOnTop();
+                return;
+            }
+        }
+    }
+
     private static int GetForegroundPid()
     {
         IntPtr hwnd = GetForegroundWindow();
@@ -751,6 +804,21 @@ internal sealed class MetricsOverlayForm : Form
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    private const uint EventSystemForeground = 0x0003;
+    private const uint WinEventOutOfContext = 0x0000;
+    private delegate void WinEventProc(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+    private WinEventProc? _foregroundProc; // referencia viva para el GC
+    private IntPtr _foregroundHook;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmod, WinEventProc proc,
+        uint idProcess, uint idThread, uint flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDc);
