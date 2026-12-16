@@ -17,8 +17,9 @@ namespace CapturaRapida;
 internal sealed class PresentMonReader : IDisposable
 {
     private const string SessionName = "CapturaRapida";
-    private const double FpsWindowSeconds = 1.0;
-    private const double InputWindowSeconds = 10.0;
+    // CPUStartTime de PresentMon viene en milisegundos desde el inicio de la captura.
+    private const double FpsWindowMs = 1000.0;
+    private const double InputWindowMs = 10000.0;
     private const int MaxInputSamples = 20;
     private static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RetryAfter = TimeSpan.FromSeconds(15);
@@ -327,7 +328,7 @@ internal sealed class PresentMonReader : IDisposable
             // La ventana se mide con el tiempo de cada swapchain: PresentMon no emite las filas
             // de distintas swapchains en orden.
             sc.Frames.Enqueue((start, frameMs, displayLatencyMs));
-            while (sc.Frames.Count > 0 && sc.Frames.Peek().Start < start - FpsWindowSeconds)
+            while (sc.Frames.Count > 0 && sc.Frames.Peek().Start < start - FpsWindowMs)
             {
                 sc.Frames.Dequeue();
             }
@@ -337,7 +338,7 @@ internal sealed class PresentMonReader : IDisposable
                 pf.Inputs.Enqueue((start, ms));
             }
             while (pf.Inputs.Count > 0 &&
-                   (pf.Inputs.Count > MaxInputSamples || pf.Inputs.Peek().Start < start - InputWindowSeconds))
+                   (pf.Inputs.Count > MaxInputSamples || pf.Inputs.Peek().Start < start - InputWindowMs))
             {
                 pf.Inputs.Dequeue();
             }
