@@ -24,9 +24,19 @@ internal sealed class PresentMonReader : IDisposable
     private static readonly TimeSpan RetryAfter = TimeSpan.FromSeconds(15);
     private const int MaxFailedStarts = 3;
 
+    /// <summary>
+    /// Un juego puede tener varias swapchains (ventanas ocultas, overlays de Steam/Discord, menús).
+    /// Mezclarlas infla los FPS, así que se guardan por separado.
+    /// </summary>
+    private sealed class SwapChainFrames
+    {
+        public readonly Queue<(double Start, double FrameTimeMs, double? DisplayLatencyMs)> Frames = new();
+        public long LastArrivalTicks;
+    }
+
     private sealed class ProcessFrames
     {
-        public readonly Queue<(double Start, double FrameTimeMs)> Frames = new();
+        public readonly Dictionary<ulong, SwapChainFrames> SwapChains = new();
         public readonly Queue<(double Start, double LatencyMs)> Inputs = new();
         public long LastArrivalTicks;
     }
@@ -155,28 +165,57 @@ internal sealed class PresentMonReader : IDisposable
         }
     }
 
-    /// <summary>FPS y latencia de input (ms) del proceso indicado, o null si no hay datos.</summary>
+    /// <summary>
+    /// FPS y latencia de input (ms) del proceso indicado, o null si no hay datos.
+    /// Usa solo la swapchain principal (la que más frames muestra en pantalla).
+    /// La latencia es la medida por PresentMon (input → pantalla) si hubo input detectado;
+    /// si no, se estima como frame → pantalla + medio frame (espera promedio del input).
+    /// </summary>
     public (double? Fps, double? InputLatencyMs) GetStats(int pid)
     {
         lock (_lock)
         {
-            if (!_byPid.TryGetValue(pid, out ProcessFrames? pf))
+            if (!_byPid.TryGetValue(pid, out ProcessFrames? pf) ||
+                Stopwatch.GetElapsedTime(pf.LastArrivalTicks) > StaleAfter)
             {
                 return (null, null);
             }
 
-            bool stale = Stopwatch.GetElapsedTime(pf.LastArrivalTicks) > StaleAfter;
-            double? fps = null;
-            if (!stale && pf.Frames.Count > 0)
+            SwapChainFrames? main = null;
+            int bestDisplayed = -1, bestTotal = -1;
+            foreach (SwapChainFrames sc in pf.SwapChains.Values)
             {
-                double avg = pf.Frames.Average(f => f.FrameTimeMs);
-                if (avg > 0)
+                if (sc.Frames.Count == 0 || Stopwatch.GetElapsedTime(sc.LastArrivalTicks) > StaleAfter)
                 {
-                    fps = 1000.0 / avg;
+                    continue;
+                }
+                int displayed = sc.Frames.Count(f => f.DisplayLatencyMs is not null);
+                if (displayed > bestDisplayed || (displayed == bestDisplayed && sc.Frames.Count > bestTotal))
+                {
+                    main = sc;
+                    bestDisplayed = displayed;
+                    bestTotal = sc.Frames.Count;
                 }
             }
 
-            double? input = !stale && pf.Inputs.Count > 0 ? pf.Inputs.Average(i => i.LatencyMs) : null;
+            if (main == null)
+            {
+                return (null, null);
+            }
+
+            double avgFrame = main.Frames.Average(f => f.FrameTimeMs);
+            double? fps = avgFrame > 0 ? 1000.0 / avgFrame : null;
+
+            double? input = null;
+            if (pf.Inputs.Count > 0)
+            {
+                input = pf.Inputs.Average(i => i.LatencyMs);
+            }
+            else if (bestDisplayed > 0)
+            {
+                input = main.Frames.Where(f => f.DisplayLatencyMs is not null).Average(f => f.DisplayLatencyMs!.Value)
+                        + avgFrame / 2;
+            }
             return (fps, input);
         }
     }
@@ -211,6 +250,8 @@ internal sealed class PresentMonReader : IDisposable
             int iStart = Array.IndexOf(cols, "CPUStartTime");
             int iFrame = Array.IndexOf(cols, "FrameTime");
             int iInput = Array.IndexOf(cols, "AllInputToPhotonLatency");
+            int iSwap = Array.IndexOf(cols, "SwapChainAddress");
+            int iDisplay = Array.IndexOf(cols, "DisplayLatency");
             if (iPid < 0 || iStart < 0 || iFrame < 0)
             {
                 LastError = "Formato de CSV de PresentMon inesperado";
@@ -219,8 +260,9 @@ internal sealed class PresentMonReader : IDisposable
             string? line;
             while ((line = stdout.ReadLine()) != null)
             {
-                // Parseo sin Split: solo se leen las 4 columnas que importan.
+                // Parseo sin Split: solo se leen las columnas que importan.
                 ReadOnlySpan<char> pidF = default, startF = default, frameF = default, inputF = default;
+                ReadOnlySpan<char> swapF = default, displayF = default;
                 ReadOnlySpan<char> rest = line.AsSpan();
                 for (int col = 0; ; col++)
                 {
@@ -230,6 +272,8 @@ internal sealed class PresentMonReader : IDisposable
                     else if (col == iStart) startF = field;
                     else if (col == iFrame) frameF = field;
                     else if (col == iInput) inputF = field;
+                    else if (col == iSwap) swapF = field;
+                    else if (col == iDisplay) displayF = field;
                     if (comma < 0)
                     {
                         break;
@@ -245,7 +289,15 @@ internal sealed class PresentMonReader : IDisposable
                     continue;
                 }
 
-                AddFrame(pid, start, frameMs, TryParse(inputF, out double inputMs) ? inputMs : null);
+                if (swapF.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                {
+                    swapF = swapF[2..];
+                }
+                ulong swapChain = ulong.TryParse(swapF, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong sc) ? sc : 0;
+
+                AddFrame(pid, swapChain, start, frameMs,
+                    TryParse(displayF, out double displayMs) && displayMs > 0 ? displayMs : null,
+                    TryParse(inputF, out double inputMs) && inputMs > 0 ? inputMs : null);
             }
         }
         catch
@@ -254,7 +306,7 @@ internal sealed class PresentMonReader : IDisposable
         }
     }
 
-    private void AddFrame(int pid, double start, double frameMs, double? inputMs)
+    private void AddFrame(int pid, ulong swapChain, double start, double frameMs, double? displayLatencyMs, double? inputMs)
     {
         lock (_lock)
         {
@@ -263,12 +315,21 @@ internal sealed class PresentMonReader : IDisposable
                 pf = new ProcessFrames();
                 _byPid[pid] = pf;
             }
-
-            pf.LastArrivalTicks = Stopwatch.GetTimestamp();
-            pf.Frames.Enqueue((start, frameMs));
-            while (pf.Frames.Count > 0 && pf.Frames.Peek().Start < start - FpsWindowSeconds)
+            if (!pf.SwapChains.TryGetValue(swapChain, out SwapChainFrames? sc))
             {
-                pf.Frames.Dequeue();
+                sc = new SwapChainFrames();
+                pf.SwapChains[swapChain] = sc;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            pf.LastArrivalTicks = now;
+            sc.LastArrivalTicks = now;
+            // La ventana se mide con el tiempo de cada swapchain: PresentMon no emite las filas
+            // de distintas swapchains en orden.
+            sc.Frames.Enqueue((start, frameMs, displayLatencyMs));
+            while (sc.Frames.Count > 0 && sc.Frames.Peek().Start < start - FpsWindowSeconds)
+            {
+                sc.Frames.Dequeue();
             }
 
             if (inputMs is double ms)
@@ -289,6 +350,14 @@ internal sealed class PresentMonReader : IDisposable
                                            .Select(kv => kv.Key).ToList())
                 {
                     _byPid.Remove(dead);
+                }
+                foreach (ProcessFrames p in _byPid.Values)
+                {
+                    foreach (ulong dead in p.SwapChains.Where(kv => Stopwatch.GetElapsedTime(kv.Value.LastArrivalTicks) > TimeSpan.FromSeconds(10))
+                                                       .Select(kv => kv.Key).ToList())
+                    {
+                        p.SwapChains.Remove(dead);
+                    }
                 }
             }
         }

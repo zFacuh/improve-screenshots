@@ -23,6 +23,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly NotifyIcon _trayIcon;
     private readonly Icon _appIcon;
     private readonly HotkeyMessageWindow _hotkeyWindow;
+    private readonly LowLevelHotkeyHook _keyboardHook;
     private readonly ToolStripMenuItem _startupMenuItem;
     private readonly ToolStripMenuItem _metricsMenuItem;
     private OverlayForm? _activeOverlay;
@@ -75,18 +76,28 @@ internal sealed class TrayAppContext : ApplicationContext
             ModControl | ModShift | ModNoRepeat,
             (uint)Keys.S);
 
-        if (!registered)
-        {
-            _trayIcon.Text = "CapturaRápida (Atajo ocupado - usar clic)";
-        }
-
         bool metricsRegistered = NativeMethods.RegisterHotKey(
             _hotkeyWindow.Handle,
             MetricsHotkeyId,
             ModControl | ModShift | ModNoRepeat,
             (uint)Keys.M);
 
-        if (!metricsRegistered)
+        // Hook de teclado de bajo nivel: muchos juegos registran el teclado con RIDEV_NOHOTKEYS,
+        // que desactiva RegisterHotKey mientras están en primer plano. El hook corre antes y
+        // no le afecta. RegisterHotKey queda como respaldo (no hay doble disparo: el hook se
+        // traga la tecla, así que Windows nunca genera el WM_HOTKEY).
+        _keyboardHook = new LowLevelHotkeyHook(_hotkeyWindow.Handle, new Dictionary<Keys, int>
+        {
+            [Keys.S] = HotkeyId,
+            [Keys.M] = MetricsHotkeyId
+        });
+
+        if (!registered && !_keyboardHook.IsInstalled)
+        {
+            _trayIcon.Text = "CapturaRápida (Atajo ocupado - usar clic)";
+        }
+
+        if (!metricsRegistered && !_keyboardHook.IsInstalled)
         {
             _metricsMenuItem.Text = "Mostrar métricas (atajo ocupado)";
         }
@@ -193,6 +204,7 @@ internal sealed class TrayAppContext : ApplicationContext
 
         if (disposing)
         {
+            _keyboardHook.Dispose();
             NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, HotkeyId);
             NativeMethods.UnregisterHotKey(_hotkeyWindow.Handle, MetricsHotkeyId);
             _metricsOverlay?.Close();
@@ -256,6 +268,95 @@ internal sealed class HotkeyMessageWindow : NativeWindow
         }
         base.WndProc(ref m);
     }
+}
+
+/// <summary>
+/// Detecta Ctrl + Shift + tecla con WH_KEYBOARD_LL y le manda WM_HOTKEY a la ventana de atajos.
+/// El callback solo postea un mensaje (debe ser rapidísimo: si tarda, Windows quita el hook).
+/// Se traga la tecla para que el juego no la reciba.
+/// </summary>
+internal sealed class LowLevelHotkeyHook : IDisposable
+{
+    private const int WhKeyboardLl = 13;
+    private const int WmKeyDown = 0x0100, WmKeyUp = 0x0101, WmSysKeyDown = 0x0104, WmSysKeyUp = 0x0105;
+    private const int WmHotkey = 0x0312;
+    private const int VkShift = 0x10, VkControl = 0x11, VkMenu = 0x12, VkLWin = 0x5B, VkRWin = 0x5C;
+
+    private readonly IntPtr _target;
+    private readonly Dictionary<Keys, int> _keys;
+    private readonly HookProc _proc; // referencia viva para que el GC no lo junte
+    private readonly HashSet<int> _swallowed = new();
+    private IntPtr _hook;
+
+    public LowLevelHotkeyHook(IntPtr target, Dictionary<Keys, int> keys)
+    {
+        _target = target;
+        _keys = keys;
+        _proc = Callback;
+        _hook = SetWindowsHookEx(WhKeyboardLl, _proc, GetModuleHandle(null), 0);
+    }
+
+    public bool IsInstalled => _hook != IntPtr.Zero;
+
+    private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0)
+        {
+            int msg = wParam.ToInt32();
+            int vk = Marshal.ReadInt32(lParam); // KBDLLHOOKSTRUCT.vkCode
+
+            if (msg is WmKeyDown or WmSysKeyDown && _keys.TryGetValue((Keys)vk, out int id) &&
+                IsDown(VkControl) && IsDown(VkShift) &&
+                !IsDown(VkMenu) && !IsDown(VkLWin) && !IsDown(VkRWin))
+            {
+                // Autorepeat (tecla mantenida): tragarla sin volver a disparar.
+                if (_swallowed.Add(vk))
+                {
+                    PostMessage(_target, WmHotkey, (IntPtr)id, IntPtr.Zero);
+                }
+                return (IntPtr)1;
+            }
+
+            if (msg is WmKeyUp or WmSysKeyUp && _swallowed.Remove(vk))
+            {
+                return (IntPtr)1;
+            }
+        }
+        return CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    private static bool IsDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    public void Dispose()
+    {
+        if (_hook != IntPtr.Zero)
+        {
+            UnhookWindowsHookEx(_hook);
+            _hook = IntPtr.Zero;
+        }
+    }
+
+    private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandle(string? lpModuleName);
 }
 
 internal static class NativeMethods

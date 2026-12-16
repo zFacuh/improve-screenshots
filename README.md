@@ -11,7 +11,7 @@ Herramienta nativa para Windows (C# / .NET 10 WinForms) para capturar pantalla c
   - CPU: contador de Windows (igual que el Administrador de tareas). RAM: API de Windows.
   - GPU, temperatura de GPU y VRAM: NVML (viene con el driver de NVIDIA).
   - Temperatura de CPU: memoria compartida de MSI Afterburner (tiene que estar abierto).
-  - FPS y delay de input de la app en primer plano: [PresentMon](https://github.com/GameTechDev/PresentMon) de Intel. Bajar `PresentMon-<versión>-x64.exe` a `tools/`; se copia solo al compilar. El delay de input es una estimación de PresentMon (input → pantalla) y solo aparece cuando hay input.
+  - FPS y delay de input de la app en primer plano: [PresentMon](https://github.com/GameTechDev/PresentMon) de Intel. Bajar `PresentMon-<versión>-x64.exe` a `tools/`; se copia solo al compilar. Los FPS se toman de la swapchain principal del juego (se ignoran ventanas ocultas y overlays). El delay de input es el que mide PresentMon (input → pantalla) cuando detecta input; si no, se estima como frame → pantalla + medio frame.
   - No se ve sobre juegos en pantalla completa exclusiva (sí en ventana o sin bordes).
 - **Segundo plano silencioso:** corre en la bandeja del sistema sin notificaciones emergentes, con opción de inicio automático con Windows.
 
